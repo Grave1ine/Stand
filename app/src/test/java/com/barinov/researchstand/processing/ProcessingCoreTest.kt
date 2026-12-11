@@ -4,7 +4,9 @@ import com.barinov.researchstand.model.ExperimentConfig
 import com.barinov.researchstand.model.LoadLevel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.atomic.AtomicBoolean
 
 class ProcessingCoreTest {
     @Test
@@ -50,5 +52,18 @@ class ProcessingCoreTest {
         val heavy = ProcessingCore.reference(records, workFactor = 2)
         assertEquals(light.count, heavy.count)
         assertNotEquals(light.sum, heavy.sum)
+    }
+
+    @Test
+    fun prepareStopsWhenCancelled() {
+        val records = DatasetGenerator.generate(LoadLevel.SMALL.inputCount, ExperimentConfig.SEED)
+        val cancelled = AtomicBoolean(false)
+        var seen = 0
+        val prepared = ProcessingCore.prepare(records, workFactor = LoadLevel.SMALL.workFactor) {
+            seen += 1
+            if (seen > 4) cancelled.set(true)
+            cancelled.get()
+        }
+        assertTrue(prepared.size < LoadLevel.SMALL.expectedOutput)
     }
 }

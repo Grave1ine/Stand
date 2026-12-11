@@ -24,12 +24,15 @@ import com.barinov.researchstand.strategy.RunRequest
 import com.barinov.researchstand.strategy.RunningTask
 import com.barinov.researchstand.strategy.StrategyOutcome
 import com.barinov.researchstand.strategy.ThreadHandlerStrategy
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 
 data class StandUiState(
@@ -44,6 +47,8 @@ class ResearchViewModel(application: Application) : AndroidViewModel(application
     val state: LiveData<StandUiState> = _state
     private val probes = UiProbeRecorder()
     private var task: RunningTask? = null
+    private var runJob: Job? = null
+    private val cancelRequested = AtomicBoolean(false)
 
     fun attachMarker(view: TextView) {
         probes.attach(view)
@@ -51,72 +56,101 @@ class ResearchViewModel(application: Application) : AndroidViewModel(application
 
     fun start(strategyId: StrategyId, scenario: Scenario, load: LoadLevel) {
         if (_state.value?.running == true) return
-        viewModelScope.launch {
-            _state.value = StandUiState(
-                running = true,
-                phase = "Готовлю набор и эталон. Это время в замер обработки не входит.",
-            )
-            val records = withContext(Dispatchers.Default) {
-                DatasetGenerator.generate(load.inputCount)
-            }
-            val reference = withContext(Dispatchers.Default) {
-                ProcessingCore.reference(records, load.workFactor)
-            }
-            val request = RunRequest(
-                chunks = DatasetGenerator.split(records),
-                workFactor = load.workFactor,
-                paced = scenario.paced,
-                parallelism = ExperimentConfig.PARALLELISM,
-            )
-            _state.value = StandUiState(
-                running = true,
-                phase = "Идёт обработка: ${strategyId.title}",
-            )
-            probes.start()
-            val strategy = createStrategy(strategyId)
-            val outcome = suspendCancellableCoroutine { continuation ->
-                val running = strategy.start(request) { result ->
-                    if (continuation.isActive) continuation.resume(result)
+        cancelRequested.set(false)
+        runJob = viewModelScope.launch {
+            try {
+                _state.value = StandUiState(
+                    running = true,
+                    phase = "Готовлю набор и эталон. Это время в замер обработки не входит.",
+                )
+                val records = withContext(Dispatchers.Default) {
+                    if (cancelRequested.get()) emptyList()
+                    else DatasetGenerator.generate(load.inputCount)
                 }
-                task = running
-                continuation.invokeOnCancellation { running.cancel() }
-            }
-            task = null
-            val samples = probes.stop()
-            val stats = summarize(samples)
-            val state = when (outcome) {
-                is StrategyOutcome.Cancelled -> StandUiState(
-                    running = false,
-                    phase = "Запуск отменён",
-                    report = formatStats(stats),
+                if (abortIfCancelled()) return@launch
+                val reference = withContext(Dispatchers.Default) {
+                    ProcessingCore.reference(records, load.workFactor) { cancelRequested.get() }
+                }
+                if (abortIfCancelled()) return@launch
+                val request = RunRequest(
+                    chunks = DatasetGenerator.split(records),
+                    workFactor = load.workFactor,
+                    paced = scenario.paced,
+                    parallelism = ExperimentConfig.PARALLELISM,
                 )
-                is StrategyOutcome.Failure -> StandUiState(
-                    running = false,
-                    phase = "Сбой: ${outcome.message}",
-                    report = formatStats(stats),
+                _state.value = StandUiState(
+                    running = true,
+                    phase = "Идёт обработка: ${strategyId.title}",
                 )
-                is StrategyOutcome.Success -> {
-                    val actual = withContext(Dispatchers.Default) {
-                        ProcessingCore.finalize(outcome.records)
+                probes.start()
+                val strategy = createStrategy(strategyId)
+                val outcome = suspendCancellableCoroutine { continuation ->
+                    val running = strategy.start(request) { result ->
+                        if (continuation.isActive) continuation.resume(result)
                     }
-                    val report = buildReport(
-                        strategyId, scenario, load, reference, actual, outcome.elapsedNs, stats,
-                    )
-                    StandUiState(
-                        running = false,
-                        phase = if (report.correct) "Готово, результат совпал с эталоном" else "Готово, результат не совпал с эталоном",
-                        report = report.text,
-                        exportJson = report.json,
-                    )
+                    task = running
+                    continuation.invokeOnCancellation { running.cancel() }
+                    if (cancelRequested.get()) running.cancel()
                 }
+                task = null
+                val samples = probes.stop()
+                if (abortIfCancelled()) return@launch
+                val stats = summarize(samples)
+                val state = when (outcome) {
+                    is StrategyOutcome.Cancelled -> cancelledState()
+                    is StrategyOutcome.Failure -> StandUiState(
+                        running = false,
+                        phase = "Сбой: ${outcome.message}",
+                        report = formatStats(stats),
+                    )
+                    is StrategyOutcome.Success -> {
+                        val actual = withContext(Dispatchers.Default) {
+                            ProcessingCore.finalize(outcome.records)
+                        }
+                        if (abortIfCancelled()) return@launch
+                        val report = buildReport(
+                            strategyId, scenario, load, reference, actual, outcome.elapsedNs, stats,
+                        )
+                        StandUiState(
+                            running = false,
+                            phase = if (report.correct) "Готово, результат совпал с эталоном" else "Готово, результат не совпал с эталоном",
+                            report = report.text,
+                            exportJson = report.json,
+                        )
+                    }
+                }
+                if (!cancelRequested.get()) _state.value = state
+            } catch (_: CancellationException) {
+                probes.stop()
+                task = null
+                _state.value = cancelledState()
             }
-            _state.value = state
         }
     }
 
     fun cancel() {
+        cancelRequested.set(true)
         task?.cancel()
+        runJob?.cancel()
+        probes.stop()
+        task = null
+        _state.value = cancelledState()
     }
+
+    private fun abortIfCancelled(): Boolean {
+        if (!cancelRequested.get()) return false
+        probes.stop()
+        task = null
+        _state.value = cancelledState()
+        return true
+    }
+
+    private fun cancelledState() = StandUiState(
+        running = false,
+        phase = "Запуск отменён",
+        report = "",
+        exportJson = null,
+    )
 
     private fun createStrategy(id: StrategyId) = when (id) {
         StrategyId.THREAD_HANDLER -> ThreadHandlerStrategy()

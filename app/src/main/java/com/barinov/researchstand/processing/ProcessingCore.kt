@@ -26,8 +26,12 @@ data class FinalResult(
  * нет, поэтому конкретный хеш — хеш этого ядра, а не несохранённой программы.
  */
 object ProcessingCore {
-    fun reference(records: List<InputRecord>, workFactor: Int): FinalResult {
-        return finalize(prepare(records, workFactor))
+    fun reference(
+        records: List<InputRecord>,
+        workFactor: Int,
+        isCancelled: () -> Boolean = { false },
+    ): FinalResult {
+        return finalize(prepare(records, workFactor, isCancelled))
     }
 
     fun prepare(
@@ -38,7 +42,9 @@ object ProcessingCore {
         val prepared = ArrayList<ProcessedRecord>(records.size)
         for (record in records) {
             if (isCancelled()) return prepared
-            transform(record, workFactor)?.let(prepared::add)
+            val transformed = transform(record, workFactor, isCancelled)
+            if (isCancelled()) return prepared
+            transformed?.let(prepared::add)
         }
         return prepared
     }
@@ -66,20 +72,35 @@ object ProcessingCore {
         )
     }
 
-    private fun transform(record: InputRecord, workFactor: Int): ProcessedRecord? {
+    private fun transform(
+        record: InputRecord,
+        workFactor: Int,
+        isCancelled: () -> Boolean,
+    ): ProcessedRecord? {
         if (record.rawText.isEmpty() || record.value < 0) return null
         if (record.id % 8 == 0) return null
+        if (isCancelled()) return null
         val normalized = Normalizer.normalize(record.rawText, Normalizer.Form.NFKC)
-        val score = integerTransform(record.id, record.value, normalized.length, workFactor)
+        val score = integerTransform(record.id, record.value, normalized.length, workFactor, isCancelled)
+            ?: return null
         val groupKey = normalized.firstOrNull()?.toString() ?: "#"
         return ProcessedRecord(record.id, normalized, score, groupKey)
     }
 
-    private fun integerTransform(id: Int, value: Int, textLength: Int, workFactor: Int): Long {
+    private fun integerTransform(
+        id: Int,
+        value: Int,
+        textLength: Int,
+        workFactor: Int,
+        isCancelled: () -> Boolean,
+    ): Long? {
         var state = value.toLong() xor (id.toLong() * GOLDEN) xor textLength.toLong()
         var accumulator = 0L
         var step = 0
         while (step < workFactor) {
+            // Отмена проверяется каждые 256 шагов: иначе один work factor
+            // держит поток десятки миллисекунд без реакции на кнопку.
+            if ((step and 0xFF) == 0 && isCancelled()) return null
             state = state xor (state shl 13)
             state = state xor (state ushr 7)
             state = state xor (state shl 17)
